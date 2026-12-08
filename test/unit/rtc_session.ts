@@ -10,7 +10,8 @@ import sinonChai from 'sinon-chai';
 chai.use(sinonChai);
 
 import RtcSession from '../../src/rtc_session';
-import { RTCSessionState, GrabLocalMediaState, CreateOfferState, SetLocalSessionDescriptionState, ConnectSignalingAndIceCollectionState, InviteAnswerState, AcceptState, TalkingState, CleanUpState, DisconnectedState, FailedState } from '../../src/rtc_session';
+import { RTCSessionState, GrabLocalMediaState, CreateOfferState, SetLocalSessionDescriptionState, ConnectSignalingAndIceCollectionState, InviteAnswerState, AcceptState, TalkingState, CleanUpState, DisconnectedState, FailedState, ConnectContactState } from '../../src/rtc_session';
+import { createSilentMediaStream } from '../../src/idle_silent_track';
 import { RTC_ERRORS } from '../../src/rtc_const';
 import { BusyException, CallNotFoundException } from '../../src/exceptions';
 import StandardStrategy from "../../src/strategies/StandardStrategy";
@@ -840,6 +841,94 @@ describe('RTC session', () => {
             chai.expect(session._stopSession.calledOnce).to.be.true;
             chai.expect(session._onSessionFailed.calledOnce).to.be.true;
             chai.expect(session._onSessionDestroyed.calledOnce).to.be.true;
+        });
+    });
+
+    describe('ConnectContactState', () => {
+        afterEach(() => {
+            delete (globalThis as any).AudioContext;
+        });
+
+        function installFakeAudioContext() {
+            const fakeTrack = { kind: 'audio', stop: sinon.spy(), enabled: true };
+            (globalThis as any).AudioContext = function () {
+                this.close = sinon.stub().resolves();
+                this.createOscillator = () => ({ connect: sinon.stub(), start: sinon.stub() });
+                this.createGain = () => ({ gain: { value: 0 }, connect: sinon.stub() });
+                this.createMediaStreamDestination = () => ({
+                    stream: { getAudioTracks: () => [fakeTrack] }
+                });
+            };
+            return fakeTrack;
+        }
+
+        function mockLogger() {
+            const chain = { sendInternalLogToServer: sinon.spy(), withException: sinon.spy() };
+            return {
+                log: sinon.spy(),
+                error: sinon.stub().returns(chain),
+                info: sinon.stub().returns(chain),
+                warn: sinon.stub().returns(chain)
+            };
+        }
+
+        it('waits for getUserMedia before connectContact when the idle sender is silent', async () => {
+            installFakeAudioContext();
+            const silentTrack = createSilentMediaStream().getAudioTracks()[0];
+            let resolveGum: (stream: any) => void = () => undefined;
+            const gumPromise = new Promise((resolve) => { resolveGum = resolve; });
+            const connectContact = sinon.spy();
+            const replaceTrack = sinon.stub().resolves();
+            const session: any = {
+                _sessionReport: {},
+                _isUserProvidedStream: false,
+                _pcm: { _signalingChannel: { connectContact }, _mediaStream: null },
+                _pc: { getSenders: () => [{ track: silentTrack, replaceTrack }] },
+                _onLocalStreamAdded: sinon.spy(),
+                _logger: mockLogger(),
+                _buildMediaConstraints: () => ({ audio: true }),
+                _strategy: {
+                    _gUM: () => gumPromise,
+                    _createMediaStream: (track: any) => ({ getAudioTracks: () => [track] })
+                },
+                transit: sinon.spy()
+            };
+            const state = new ConnectContactState(session);
+            session._state = state;
+
+            state.onEnter();
+            chai.expect(connectContact).to.not.have.been.called;
+
+            const newTrack = { kind: 'audio', getSettings: () => ({ deviceId: 'mic' }) };
+            resolveGum({ getAudioTracks: () => [newTrack] });
+            for (let i = 0; i < 20; i++) { await Promise.resolve(); }
+
+            chai.expect(replaceTrack).to.have.been.calledOnce;
+            chai.expect(connectContact).to.have.been.calledOnce;
+        });
+
+        it('connects immediately when the existing track is a live microphone', () => {
+            const connectContact = sinon.spy();
+            const liveTrack = { kind: 'audio', stop: sinon.spy() };
+            const session: any = {
+                _sessionReport: {},
+                _isUserProvidedStream: false,
+                _pcm: { _signalingChannel: { connectContact }, _mediaStream: null },
+                _pc: { getSenders: () => [{ track: liveTrack, replaceTrack: sinon.stub().resolves() }] },
+                _onLocalStreamAdded: sinon.spy(),
+                _logger: mockLogger(),
+                _buildMediaConstraints: () => ({ audio: true }),
+                _strategy: {
+                    _gUM: () => new Promise(() => {}),
+                    _createMediaStream: (track: any) => ({ getAudioTracks: () => [track] })
+                },
+                transit: sinon.spy()
+            };
+            const state = new ConnectContactState(session);
+            session._state = state;
+
+            state.onEnter();
+            chai.expect(connectContact).to.have.been.calledOnce;
         });
     });
 });

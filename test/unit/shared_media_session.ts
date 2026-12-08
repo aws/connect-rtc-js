@@ -1355,6 +1355,100 @@ describe('SharedMediaSession', () => {
                 for (let i = 0; i < 20; i++) { await Promise.resolve(); }
                 expect((session as any)._doGUM).to.have.been.called;
             });
+
+            it('does not call getUserMedia when a persistent connection is idle on StandardStrategy', () => {
+                const fakeTrack = { kind: 'audio', stop: sinon.spy(), enabled: true };
+                (globalThis as any).AudioContext = function () {
+                    this.close = sinon.stub().resolves();
+                    this.createOscillator = () => ({ connect: sinon.stub(), start: sinon.stub() });
+                    this.createGain = () => ({ gain: { value: 0 }, connect: sinon.stub() });
+                    this.createMediaStreamDestination = () => ({
+                        stream: { getAudioTracks: () => [fakeTrack] }
+                    });
+                };
+                const idleConfig = {
+                    ...config,
+                    contactToken: null,
+                    isPersistentConnectionEnabled: true
+                };
+                const session = new SharedMediaSession(idleConfig);
+                session._isUserProvidedStream = false;
+                const doGUM = sinon.stub(session, '_doGUM');
+                const state = new GrabLocalMediaState(session);
+                (session as any)._state = state;
+                const transitSpy = sinon.spy(state, 'transit');
+
+                state.onEnter();
+
+                expect(doGUM).to.not.have.been.called;
+                expect(session._localStream).to.exist;
+                expect(transitSpy.firstCall.args[0]).to.be.instanceOf(CreateOfferState);
+                delete (globalThis as any).AudioContext;
+            });
+
+            it('still calls getUserMedia when there is no contact token without persistent connection', async () => {
+                const idleConfig = { ...config, contactToken: null, isPersistentConnectionEnabled: false };
+                const session = new SharedMediaSession(idleConfig);
+                session._isUserProvidedStream = false;
+                const doGUM = sinon.stub(session, '_doGUM').returns(new Promise(() => {}));
+                const state = new GrabLocalMediaState(session);
+                (session as any)._state = state;
+
+                state.onEnter();
+                for (let i = 0; i < 20; i++) { await Promise.resolve(); }
+
+                expect(doGUM).to.have.been.called;
+            });
+        });
+
+        describe('releaseMicrophoneWhileIdle', () => {
+            it('stops the microphone track on StandardStrategy', async () => {
+                const fakeTrack = { kind: 'audio', stop: sinon.spy(), enabled: true };
+                (globalThis as any).AudioContext = function () {
+                    this.close = sinon.stub().resolves();
+                    this.createOscillator = () => ({ connect: sinon.stub(), start: sinon.stub() });
+                    this.createGain = () => ({ gain: { value: 0 }, connect: sinon.stub() });
+                    this.createMediaStreamDestination = () => ({
+                        stream: { getAudioTracks: () => [fakeTrack] }
+                    });
+                };
+                const session = new SharedMediaSession(config);
+                const oldStop = sinon.spy();
+                const oldTrack = { kind: 'audio', enabled: true, stop: oldStop };
+                (session as any)._localStream = {
+                    getAudioTracks: () => [oldTrack],
+                    removeTrack: sinon.spy(),
+                    addTrack: sinon.spy()
+                };
+                const replaceTrack = sinon.stub().resolves();
+                (session as any)._pc = {
+                    getSenders: () => [{ track: { kind: 'audio' }, replaceTrack }]
+                };
+
+                await session.releaseMicrophoneWhileIdle();
+
+                expect(oldStop).to.have.been.calledOnce;
+                expect(replaceTrack).to.have.been.calledOnce;
+                delete (globalThis as any).AudioContext;
+            });
+
+            it('does not stop a user-provided microphone', async () => {
+                const session = new SharedMediaSession(config);
+                session._isUserProvidedStream = true;
+                const oldStop = sinon.spy();
+                (session as any)._localStream = {
+                    getAudioTracks: () => [{ kind: 'audio', enabled: true, stop: oldStop }]
+                };
+                const replaceTrack = sinon.stub().resolves();
+                (session as any)._pc = {
+                    getSenders: () => [{ track: { kind: 'audio' }, replaceTrack }]
+                };
+
+                await session.releaseMicrophoneWhileIdle();
+
+                expect(oldStop).to.not.have.been.called;
+                expect(replaceTrack).to.not.have.been.called;
+            });
         });
 
         describe('CreateOfferState', () => {

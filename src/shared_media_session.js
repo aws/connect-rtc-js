@@ -33,6 +33,14 @@ import { parseCandidate } from 'sdp';
 import StandardStrategy from "./strategies/StandardStrategy";
 import { extractMediaStatsFromStats } from "./rtp-stats";
 import { ConnectedSubstate } from './shared_media_session_talking_substates';
+import {
+    createSilentMediaStream,
+    isIdleSilentTrack,
+    isStandardBrowserStrategy,
+    replaceSenderWithSilentTrack,
+    sessionHoldsIdleSilentTrack,
+    stopIdleSilentTrack
+} from './idle_silent_track';
 
 /**
  * SharedMediaSessionState is the base class for all states in the SharedMediaSession state machine
@@ -106,51 +114,69 @@ export class GrabLocalMediaState extends SharedMediaSessionState {
         var self = this;
         if (self._sharedMediaSession._isUserProvidedStream) {
             self.transit(new CreateOfferState(self._sharedMediaSession));
+        } else if (self._sharedMediaSession._shouldCaptureIdleSilentTrack()) {
+            try {
+                const stream = createSilentMediaStream();
+                self._sharedMediaSession._idleAudioContext = stream._idleAudioContext;
+                self._sharedMediaSession._localStream = stream;
+                self._sharedMediaSession._onGumSuccess(self._sharedMediaSession);
+                self.transit(new CreateOfferState(self._sharedMediaSession));
+            } catch (e) {
+                var warnLog = self._sharedMediaSession._logger.warn('[GrabLocalMediaState] Silent idle track unavailable, capturing microphone', e);
+                if (warnLog && warnLog.sendInternalLogToServer) {
+                    warnLog.sendInternalLogToServer();
+                }
+                self._captureMicrophone();
+            }
         } else {
-
-            self._sharedMediaSession._logger.info('[GrabLocalMediaState] Ensuring strategy is connected before acquiring local media').sendInternalLogToServer();
-            self._sharedMediaSession._ensureStrategyConnected()
-                .then(() => self._sharedMediaSession._doGUM())
-                .then((stream) => {
-                    const audioTracks = stream.getAudioTracks();
-                    if (audioTracks.length > 0) {
-                        self._sharedMediaSession._selectedMicrophoneDeviceId = audioTracks[0].getSettings().deviceId;
-
-                        var replacementStream = self._sharedMediaSession._replaceStreamCallback(self, stream);
-
-                        // Promisify it if it's not a promise.
-                        if (replacementStream == undefined) {
-                            replacementStream = Promise.resolve(stream);
-                        } else if (!(replacementStream instanceof Promise)) {
-                            replacementStream = Promise.resolve(replacementStream);
-                        }
-
-                        promiseWithTimeout(replacementStream, self._sharedMediaSession._gumTimeoutMillis, new Timeout('Timed out waiting for replacement stream'))
-                            .then(stream => {
-                                const audioTracks = stream.getAudioTracks();
-
-                                if (audioTracks.length > 0) {
-                                    const track = audioTracks[0];
-
-                                    if (track.getSettings().deviceId != self._sharedMediaSession._selectedMicrophoneDeviceId) {
-                                        self._sharedMediaSession._logger.info(`[GrabLocalMediaState] Audio stream was replaced with track: ${JSON.stringify(track.getSettings())}`).sendInternalLogToServer();
-                                    }
-
-                                    self._sharedMediaSession._localStream = stream;
-                                    self.transit(new CreateOfferState(self._sharedMediaSession));
-                                } else {
-                                    self.transit(new FailedState(self._sharedMediaSession, "A audio track is required."));
-                                }
-                            }, e => {
-                                self.transit(new FailedState(self._sharedMediaSession, e));
-                            });
-                    } else {
-                        self.transit(new FailedState(self._sharedMediaSession, "A audio track is required."));
-                    }
-                }, e => {
-                    self.transit(new FailedState(self._sharedMediaSession, e));
-                });
+            self._captureMicrophone();
         }
+    }
+
+    _captureMicrophone() {
+        var self = this;
+        self._sharedMediaSession._logger.info('[GrabLocalMediaState] Ensuring strategy is connected before acquiring local media').sendInternalLogToServer();
+        self._sharedMediaSession._ensureStrategyConnected()
+            .then(() => self._sharedMediaSession._doGUM())
+            .then((stream) => {
+                const audioTracks = stream.getAudioTracks();
+                if (audioTracks.length > 0) {
+                    self._sharedMediaSession._selectedMicrophoneDeviceId = audioTracks[0].getSettings().deviceId;
+
+                    var replacementStream = self._sharedMediaSession._replaceStreamCallback(self, stream);
+
+                    // Promisify it if it's not a promise.
+                    if (replacementStream == undefined) {
+                        replacementStream = Promise.resolve(stream);
+                    } else if (!(replacementStream instanceof Promise)) {
+                        replacementStream = Promise.resolve(replacementStream);
+                    }
+
+                    promiseWithTimeout(replacementStream, self._sharedMediaSession._gumTimeoutMillis, new Timeout('Timed out waiting for replacement stream'))
+                        .then(stream => {
+                            const audioTracks = stream.getAudioTracks();
+
+                            if (audioTracks.length > 0) {
+                                const track = audioTracks[0];
+
+                                if (track.getSettings().deviceId != self._sharedMediaSession._selectedMicrophoneDeviceId) {
+                                    self._sharedMediaSession._logger.info(`[GrabLocalMediaState] Audio stream was replaced with track: ${JSON.stringify(track.getSettings())}`).sendInternalLogToServer();
+                                }
+
+                                self._sharedMediaSession._localStream = stream;
+                                self.transit(new CreateOfferState(self._sharedMediaSession));
+                            } else {
+                                self.transit(new FailedState(self._sharedMediaSession, "A audio track is required."));
+                            }
+                        }, e => {
+                            self.transit(new FailedState(self._sharedMediaSession, e));
+                        });
+                } else {
+                    self.transit(new FailedState(self._sharedMediaSession, "A audio track is required."));
+                }
+            }, e => {
+                self.transit(new FailedState(self._sharedMediaSession, e));
+            });
     }
 
     get name() {
@@ -859,6 +885,37 @@ export default class SharedMediaSession {
                 audioTrack.enabled = false;
             }
         }
+    }
+
+    /**
+     * Page-load persistent connection has no contact yet. A silent track keeps
+     * the offer's audio m-line without opening the microphone.
+     */
+    _shouldCaptureIdleSilentTrack() {
+        return !this._contactToken
+            && this._isPersistentConnectionEnabled
+            && isStandardBrowserStrategy(this._strategy);
+    }
+
+    isHoldingIdleSilentTrack() {
+        return sessionHoldsIdleSilentTrack(this);
+    }
+
+    /**
+     * Idle persistent connection must not hold the microphone. Mute first, then
+     * replace the sender with a silent track and stop the microphone track.
+     * VDI strategies and user-provided streams are left muted; those tracks
+     * are not stopped.
+     */
+    releaseMicrophoneWhileIdle() {
+        this.pauseLocalAudio();
+        return replaceSenderWithSilentTrack(this).catch((error) => {
+            var warnLog = this._logger.warn("Failed to release microphone while persistent connection is idle", error);
+            if (warnLog && warnLog.sendInternalLogToServer) {
+                warnLog.sendInternalLogToServer();
+            }
+            return false;
+        });
     }
 
     /**
@@ -1580,27 +1637,24 @@ export default class SharedMediaSession {
     }
 
     /**
-     * Refresh media stream between calls (non-blocking)
-     * Called when a new call arrives after previous calls have ended
-     * Handles audio device changes that occurred between calls
-     * This is particularly important for:
-     * - VDI users who may have device changes between calls
-     * - Non-VDI users with audio permission disabled who face device issues
+     * Refresh media stream between calls.
+     * Called when a new call arrives after previous calls have ended.
+     * Returns a promise so the next connect can wait when the idle sender
+     * is a silent track (no live microphone to unmute).
      */
     refreshMediaStreamBetweenCalls() {
         // Check if we should skip refresh
         if (this._isUserProvidedStream) {
             this._logger.log("Not refreshing media stream - user provided stream is being used");
-            return;
+            return Promise.resolve();
         }
         
         this._logger.info("Refreshing media stream between calls").sendInternalLogToServer();
         
         // Use default device constraints (no specific deviceId) - matches ConnectContact behavior
         const constraints = this._buildMediaConstraints();
-        const gumPromise = this._strategy._gUM(constraints);
-        
-        gumPromise.then((newStream) => {
+
+        return this._strategy._gUM(constraints).then((newStream) => {
             // Double-check in case user set stream during async gUM
             if (this._isUserProvidedStream) {
                 this._logger.log("User provided stream set during gUM, aborting refresh");
@@ -1622,8 +1676,11 @@ export default class SharedMediaSession {
                     const oldTrack = this._localStream.getAudioTracks()[0];
                     if (oldTrack) {
                         this._localStream.removeTrack(oldTrack);
-                        // NOTE: Do NOT stop the old track to be consistent with ConnectContact behavior.
-                        // Previous attempts to stop old tracks also stopped new tracks on Linux + Citrix for unknown reasons.
+                        // Stop only the idle silent track. Stopping a redirected VDI
+                        // microphone track has also stopped the replacement track on Citrix.
+                        if (isIdleSilentTrack(oldTrack)) {
+                            stopIdleSilentTrack(oldTrack, this);
+                        }
                     }
                     this._localStream.addTrack(newAudioTrack);
                     

@@ -1447,6 +1447,50 @@ describe('RtcPeerConnectionManagerV2', () => {
                 expect(mockSharedMediaSession.resumeLocalAudio).to.have.been.calledBefore(mockSharedMediaSession.refreshMediaStreamBetweenCalls);
             });
 
+            it('should not resume a silent idle track and should wait for refresh before connect', async () => {
+                const pcm = new RtcPeerConnectionManagerV2(config);
+                let resolveRefresh: (value?: void) => void = () => undefined;
+                const refreshPromise = new Promise<void>((resolve) => { resolveRefresh = resolve; });
+                const onSharedMediaSessionEvent = sinon.spy();
+
+                const mockSharedMediaSession = {
+                    isSharedMediaSessionHealthy: sinon.stub().returns(true),
+                    isHoldingIdleSilentTrack: sinon.stub().returns(true),
+                    refreshMediaStreamBetweenCalls: sinon.stub().returns(refreshPromise),
+                    resumeLocalAudio: sinon.spy(),
+                    isInTalkingState: sinon.stub().returns(true),
+                    getPeerConnection: sinon.stub().returns({}),
+                    mediaStream: { id: 'refreshed' }
+                };
+                pcm._sharedMediaSession = mockSharedMediaSession as any;
+                pcm._callSessions = new Map();
+                pcm._userAgentData = { ua: 'test' };
+
+                const session = pcm.createSession(
+                    'test-call-id',
+                    [{urls: ['stun:test.com']}],
+                    'test-token',
+                    'test-connection-id',
+                    mockWssManager,
+                    mockStrategy,
+                    undefined
+                );
+                session.onSharedMediaSessionEvent = onSharedMediaSessionEvent;
+
+                expect(mockSharedMediaSession.resumeLocalAudio).to.not.have.been.called;
+                expect(mockSharedMediaSession.refreshMediaStreamBetweenCalls).to.have.been.calledOnce;
+
+                let connectDone = false;
+                const connectPromise = pcm.connect('test-connection-id').then(() => { connectDone = true; });
+                for (let i = 0; i < 10; i++) { await Promise.resolve(); }
+                expect(connectDone).to.be.false;
+                expect(onSharedMediaSessionEvent).to.not.have.been.calledWith('localStreamAdded', sinon.match.any);
+
+                resolveRefresh();
+                await connectPromise;
+                expect(onSharedMediaSessionEvent).to.have.been.calledWith('localStreamAdded', mockSharedMediaSession.mediaStream);
+            });
+
             it('should NOT call resumeLocalAudio when there are active call sessions', () => {
                 const pcm = new RtcPeerConnectionManagerV2(config);
 

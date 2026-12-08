@@ -33,6 +33,12 @@ import StandardStrategy from "./strategies/StandardStrategy";
 import {
     ConnectedSubstate
 } from './rtc_session_talking_substates';
+import {
+    createSilentMediaStream,
+    isIdleSilentTrack,
+    isStandardBrowserStrategy,
+    replaceSenderWithSilentTrack
+} from './idle_silent_track';
 
 export class RTCSessionState {
     /**
@@ -89,6 +95,27 @@ export class GrabLocalMediaState extends RTCSessionState {
         if (self._rtcSession._isUserProvidedStream) {
             self.transit(new CreateOfferState(self._rtcSession));
         } else {
+            var pcm = self._rtcSession._pcm;
+            if (pcm
+                && typeof pcm.isPersistentConnectionEnabled === 'function'
+                && pcm.isPersistentConnectionEnabled()
+                && !pcm._contactToken
+                && isStandardBrowserStrategy(self._rtcSession._strategy)) {
+                try {
+                    const stream = createSilentMediaStream();
+                    self._rtcSession._idleAudioContext = stream._idleAudioContext;
+                    self._rtcSession._localStream = stream;
+                    pcm._mediaStream = stream;
+                    self._rtcSession._onGumSuccess(self._rtcSession);
+                    self.transit(new CreateOfferState(self._rtcSession));
+                    return;
+                } catch (e) {
+                    const warnLog = self.logger.warn('Silent idle track unavailable, capturing microphone', e);
+                    if (warnLog && warnLog.sendInternalLogToServer) {
+                        warnLog.sendInternalLogToServer();
+                    }
+                }
+            }
             var gumTimeoutPromise = new Promise((resolve, reject) => {
                 setTimeout(() => {
                     reject(new GumTimeout('Local media has not been initialized yet.'));
@@ -446,43 +473,82 @@ export class ConnectContactState extends RTCSessionState {
         var logger = this.logger;
         var self = this;
         rtcSession._sessionReport.isExistingPersistentPeerConnection = true;
-        rtcSession._pcm._signalingChannel.connectContact();
+
+        var existingTrack = null;
         try {
-            rtcSession._pcm._mediaStream = self._createMediaStream(rtcSession._pc.getSenders()[0].track);
-            rtcSession._onLocalStreamAdded(rtcSession, rtcSession._pcm._mediaStream);
+            existingTrack = rtcSession._pc.getSenders()[0].track;
         } catch (error) {
             logger.error("[connectContact] Failed to get audio track from existing peer connection").withException(error);
         }
-        this.transit(new TalkingState(this._rtcSession));
+        var waitForMicrophone = isIdleSilentTrack(existingTrack) && !rtcSession._isUserProvidedStream;
 
-        // if the rtcSession is using UserProvidedStream, we do not override it
+        var publishExistingStream = function () {
+            try {
+                rtcSession._pcm._mediaStream = self._createMediaStream(rtcSession._pc.getSenders()[0].track);
+                rtcSession._onLocalStreamAdded(rtcSession, rtcSession._pcm._mediaStream);
+            } catch (error) {
+                logger.error("[connectContact] Failed to get audio track from existing peer connection").withException(error);
+            }
+        };
+
+        var enterTalking = function () {
+            if (self._isCurrentState()) {
+                self.transit(new TalkingState(rtcSession));
+            }
+        };
+
+        var connectAndTalk = function () {
+            rtcSession._pcm._signalingChannel.connectContact();
+            publishExistingStream();
+            enterTalking();
+        };
+
+        if (!waitForMicrophone) {
+            connectAndTalk();
+        }
+
         if (rtcSession._isUserProvidedStream) {
             logger.log("Not resetting media stream as user provided stream is being used");
-        } else {
-            var sessionGumPromise = this._gUM(rtcSession._buildMediaConstraints());
-            sessionGumPromise.then(function (newMicrophoneStream) {
-                try {
-                    var newMicrophoneTrack = newMicrophoneStream.getAudioTracks()[0];
-                    // Replace the audio track in the RtcPeerConnection
-                    if (rtcSession._isUserProvidedStream) {
-                        logger.log("Not resetting media stream as user provided stream was set after rtcJs GUM");
-                    } else {
-                        rtcSession._pc.getSenders()[0].replaceTrack(newMicrophoneTrack).then(function () {
-                            rtcSession._pcm._mediaStream = self._createMediaStream(rtcSession._pc.getSenders()[0].track);
-                            rtcSession._onLocalStreamAdded(rtcSession, rtcSession._pcm._mediaStream);
-                            logger.log("[connectContact] Audio device set successfully and _onLocalStreamAdded triggered");
-                            logger.info(`[connectContact] Audio track settings: ${JSON.stringify(newMicrophoneTrack.getSettings())}`).sendInternalLogToServer();
-                        });
+            return;
+        }
+
+        this._gUM(rtcSession._buildMediaConstraints()).then(function (newMicrophoneStream) {
+            try {
+                var newMicrophoneTrack = newMicrophoneStream.getAudioTracks()[0];
+                if (rtcSession._isUserProvidedStream) {
+                    logger.log("Not resetting media stream as user provided stream was set after rtcJs GUM");
+                    if (waitForMicrophone) {
+                        connectAndTalk();
                     }
-                } catch (e) {
-                    logger.error("[connectContact] Failed to update audio track for the peer connection").withException(e);
                     return;
                 }
-            }).catch(function (e) {
-                logger.error("[connectContact] Failed to get microphone stream from getUserMedia").withException(e);
-                return;
-            });
-        }
+                rtcSession._pc.getSenders()[0].replaceTrack(newMicrophoneTrack).then(function () {
+                    rtcSession._pcm._mediaStream = self._createMediaStream(rtcSession._pc.getSenders()[0].track);
+                    rtcSession._onLocalStreamAdded(rtcSession, rtcSession._pcm._mediaStream);
+                    logger.log("[connectContact] Audio device set successfully and _onLocalStreamAdded triggered");
+                    logger.info(`[connectContact] Audio track settings: ${JSON.stringify(newMicrophoneTrack.getSettings())}`).sendInternalLogToServer();
+                    if (waitForMicrophone) {
+                        rtcSession._pcm._signalingChannel.connectContact();
+                        enterTalking();
+                    }
+                }).catch(function (e) {
+                    logger.error("[connectContact] Failed to update audio track for the peer connection").withException(e);
+                    if (waitForMicrophone) {
+                        connectAndTalk();
+                    }
+                });
+            } catch (e) {
+                logger.error("[connectContact] Failed to update audio track for the peer connection").withException(e);
+                if (waitForMicrophone) {
+                    connectAndTalk();
+                }
+            }
+        }).catch(function (e) {
+            logger.error("[connectContact] Failed to get microphone stream from getUserMedia").withException(e);
+            if (waitForMicrophone) {
+                connectAndTalk();
+            }
+        });
     }
 
 
@@ -688,6 +754,15 @@ export class CleanUpState extends RTCSessionState {
             }
             // For persistent connection, pause the local audio when we destroy the RtcSession, because we don't want to transmit any audio when agent is idle
             this._rtcSession.pauseLocalAudio();
+            if (typeof this._rtcSession._pcm.isPersistentConnectionEnabled === 'function'
+                && this._rtcSession._pcm.isPersistentConnectionEnabled()) {
+                var rtcSession = this._rtcSession;
+                void replaceSenderWithSilentTrack(rtcSession).then(function (replaced) {
+                    if (replaced && rtcSession._pcm) {
+                        rtcSession._pcm._mediaStream = rtcSession._localStream;
+                    }
+                }).catch(function () {});
+            }
         }
         this._startTime = Date.now();
         this._rtcSession._stopSession();
