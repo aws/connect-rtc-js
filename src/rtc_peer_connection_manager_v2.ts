@@ -54,6 +54,8 @@ export default class RtcPeerConnectionManagerV2 {
     private _closed: boolean = false;
     private _lastCallEndTimestamp: number | null = null;
     _hasEverCreatedSharedMediaSession: boolean = false;
+    _pendingMediaRefresh: Promise<void> | null = null;
+    _awaitMediaRefreshBeforeConnect: boolean = false;
 
     /**
      * Constructor for RtcPeerConnectionManagerV2
@@ -348,12 +350,14 @@ export default class RtcPeerConnectionManagerV2 {
         } 
         else if (this._sharedMediaSession && this._callSessions.size === 0) {
             this._logger.info("SharedMediaSession is idle, refreshing media stream for new call").sendInternalLogToServer();
-            // Track was paused while the session idled; re-enable synchronously at call connect (v1 parity,
-            // rtc_session.js TalkingState) — must happen before Streams' per-call track replacement,
-            // which inherits the old track's enabled state.
-            this._sharedMediaSession.resumeLocalAudio();
-            // Non-blocking call - getUserMedia runs in background while call setup proceeds
-            this._sharedMediaSession.refreshMediaStreamBetweenCalls();
+            const holdingSilent = typeof this._sharedMediaSession.isHoldingIdleSilentTrack === 'function'
+                && this._sharedMediaSession.isHoldingIdleSilentTrack();
+            if (!holdingSilent) {
+                // Live mic was only muted. Re-enable before Streams copies enabled state.
+                this._sharedMediaSession.resumeLocalAudio();
+            }
+            this._pendingMediaRefresh = this._sharedMediaSession.refreshMediaStreamBetweenCalls();
+            this._awaitMediaRefreshBeforeConnect = !!holdingSilent;
         }
         
         // Store contact-provided credentials (only used during real call, not standby PC)
@@ -460,6 +464,16 @@ export default class RtcPeerConnectionManagerV2 {
             });
         }
         callSession._sessionReport.userAgentData = JSON.stringify(this._userAgentData);
+
+        if (this._awaitMediaRefreshBeforeConnect && this._pendingMediaRefresh) {
+            try {
+                await this._pendingMediaRefresh;
+            } catch (error) {
+                this._logger.warn("Idle media refresh did not complete before connect", error).sendInternalLogToServer();
+            }
+        }
+        this._pendingMediaRefresh = null;
+        this._awaitMediaRefreshBeforeConnect = false;
 
         if (this.isSharedMediaSessionEstablished()) {
             callSession.onSharedMediaSessionEvent('isPersistentConnectionAllowlistedAndEnabled', this.isPersistentConnectionAllowlistedAndEnabled());
@@ -597,6 +611,8 @@ export default class RtcPeerConnectionManagerV2 {
                 this._logger.info(`PeerConnectionManager destroy persistent peer connection (serverInitiated: ${serverInitiated})`);
                 this._sharedMediaSession.hangup(serverInitiated);
                 this._sharedMediaSession = null;
+                this._pendingMediaRefresh = null;
+                this._awaitMediaRefreshBeforeConnect = false;
                 // the actual peer connection and media stream will be cleaned up by sharedMediaSession Hangup
                 this._pc = null;
                 this._peerConnectionId = null;
@@ -1166,6 +1182,8 @@ export default class RtcPeerConnectionManagerV2 {
      * @private
      */
     private _cleanupSharedMediaSessionState() {
+        this._pendingMediaRefresh = null;
+        this._awaitMediaRefreshBeforeConnect = false;
         this._callSessions.clear();
         this._signalingChannelManager.clearCallSessionCallbacks();
         this._sharedMediaSession = null;

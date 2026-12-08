@@ -13,6 +13,12 @@ export function isIdleSilentTrack(track) {
     return !!(track && idleSilentTracks.has(track));
 }
 
+export function sessionHoldsIdleSilentTrack(session) {
+    const stream = session && session._localStream;
+    const track = stream && stream.getAudioTracks && stream.getAudioTracks()[0];
+    return isIdleSilentTrack(track);
+}
+
 export function isStandardBrowserStrategy(strategy) {
     return !!(strategy
         && typeof strategy.getStrategyName === 'function'
@@ -72,6 +78,9 @@ export function stopIdleSilentTrack(track, session) {
  */
 export async function replaceSenderWithSilentTrack(session) {
     if (!isStandardBrowserStrategy(session._strategy)) {
+        return false;
+    }
+    if (session._isUserProvidedStream) {
         return false;
     }
     if (!session._pc || typeof session._pc.getSenders !== 'function' || !session._localStream) {

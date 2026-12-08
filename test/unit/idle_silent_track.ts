@@ -7,6 +7,7 @@ import {
     isIdleSilentTrack,
     isStandardBrowserStrategy,
     replaceSenderWithSilentTrack,
+    sessionHoldsIdleSilentTrack,
     stopIdleSilentTrack
 } from '../../src/idle_silent_track';
 
@@ -78,6 +79,39 @@ describe('idle_silent_track', () => {
         expect(replaceTrack).to.have.been.calledOnce;
         expect(oldStop).to.have.been.calledOnce;
         expect(session._localStream.removeTrack).to.have.been.calledWith(oldTrack);
+    });
+
+    it('does not stop a user-provided microphone', async () => {
+        installFakeAudioContext();
+        const oldStop = sinon.spy();
+        const replaceTrack = sinon.stub().resolves();
+        const session: any = {
+            _isUserProvidedStream: true,
+            _strategy: { getStrategyName: () => 'StandardStrategy' },
+            _pc: {
+                getSenders: () => [{ track: { kind: 'audio' }, replaceTrack }]
+            },
+            _localStream: {
+                getAudioTracks: () => [{ kind: 'audio', stop: oldStop }]
+            }
+        };
+        const replaced = await replaceSenderWithSilentTrack(session);
+        expect(replaced).to.be.false;
+        expect(oldStop).to.not.have.been.called;
+        expect(replaceTrack).to.not.have.been.called;
+    });
+
+    it('sessionHoldsIdleSilentTrack is true only for silent tracks', () => {
+        const fakeTrack = installFakeAudioContext();
+        const stream = createSilentMediaStream();
+        expect(sessionHoldsIdleSilentTrack({ _localStream: stream })).to.be.true;
+        expect(sessionHoldsIdleSilentTrack({
+            _localStream: { getAudioTracks: () => [fakeTrack] }
+        })).to.be.true;
+        expect(sessionHoldsIdleSilentTrack({
+            _localStream: { getAudioTracks: () => [{ kind: 'audio' }] }
+        })).to.be.false;
+        expect(sessionHoldsIdleSilentTrack(null)).to.be.false;
     });
 
     it('does not stop a redirected VDI microphone', async () => {

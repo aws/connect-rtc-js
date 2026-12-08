@@ -10628,6 +10628,7 @@ Object.defineProperty(exports, "__esModule", {
   value: true
 });
 exports.isIdleSilentTrack = isIdleSilentTrack;
+exports.sessionHoldsIdleSilentTrack = sessionHoldsIdleSilentTrack;
 exports.isStandardBrowserStrategy = isStandardBrowserStrategy;
 exports.createSilentMediaStream = createSilentMediaStream;
 exports.stopIdleSilentTrack = stopIdleSilentTrack;
@@ -10638,6 +10639,11 @@ exports.replaceSenderWithSilentTrack = replaceSenderWithSilentTrack;
 var idleSilentTracks = new WeakSet();
 function isIdleSilentTrack(track) {
   return !!(track && idleSilentTracks.has(track));
+}
+function sessionHoldsIdleSilentTrack(session) {
+  var stream = session && session._localStream;
+  var track = stream && stream.getAudioTracks && stream.getAudioTracks()[0];
+  return isIdleSilentTrack(track);
 }
 function isStandardBrowserStrategy(strategy) {
   return !!(strategy && typeof strategy.getStrategyName === 'function' && strategy.getStrategyName() === 'StandardStrategy');
@@ -10702,36 +10708,42 @@ function replaceSenderWithSilentTrack(session) {
           }
           return _context.a(2, false);
         case 1:
-          if (!(!session._pc || typeof session._pc.getSenders !== 'function' || !session._localStream)) {
+          if (!session._isUserProvidedStream) {
             _context.n = 2;
             break;
           }
           return _context.a(2, false);
         case 2:
-          oldTrack = session._localStream.getAudioTracks && session._localStream.getAudioTracks()[0];
-          if (!(!oldTrack || isIdleSilentTrack(oldTrack))) {
+          if (!(!session._pc || typeof session._pc.getSenders !== 'function' || !session._localStream)) {
             _context.n = 3;
             break;
           }
           return _context.a(2, false);
         case 3:
+          oldTrack = session._localStream.getAudioTracks && session._localStream.getAudioTracks()[0];
+          if (!(!oldTrack || isIdleSilentTrack(oldTrack))) {
+            _context.n = 4;
+            break;
+          }
+          return _context.a(2, false);
+        case 4:
           silentStream = createSilentMediaStream();
           silentTrack = silentStream.getAudioTracks()[0];
           sender = session._pc.getSenders().find(function (item) {
             return item.track && item.track.kind === 'audio';
           });
           if (!(!sender || typeof sender.replaceTrack !== 'function')) {
-            _context.n = 4;
+            _context.n = 5;
             break;
           }
           stopIdleSilentTrack(silentTrack, {
             _idleAudioContext: silentStream._idleAudioContext
           });
           return _context.a(2, false);
-        case 4:
-          _context.n = 5;
-          return sender.replaceTrack(silentTrack);
         case 5:
+          _context.n = 6;
+          return sender.replaceTrack(silentTrack);
+        case 6:
           try {
             oldTrack.enabled = false;
           } catch (e) {
@@ -12188,6 +12200,8 @@ class RtcPeerConnectionManagerV2 {
         this._closed = false;
         this._lastCallEndTimestamp = null;
         this._hasEverCreatedSharedMediaSession = false;
+        this._pendingMediaRefresh = null;
+        this._awaitMediaRefreshBeforeConnect = false;
         if (!RtcPeerConnectionManagerV2.instance) {
             // Validate config is provided
             if (!config) {
@@ -12424,12 +12438,14 @@ class RtcPeerConnectionManagerV2 {
         }
         else if (this._sharedMediaSession && this._callSessions.size === 0) {
             this._logger.info("SharedMediaSession is idle, refreshing media stream for new call").sendInternalLogToServer();
-            // Track was paused while the session idled; re-enable synchronously at call connect (v1 parity,
-            // rtc_session.js TalkingState) — must happen before Streams' per-call track replacement,
-            // which inherits the old track's enabled state.
-            this._sharedMediaSession.resumeLocalAudio();
-            // Non-blocking call - getUserMedia runs in background while call setup proceeds
-            this._sharedMediaSession.refreshMediaStreamBetweenCalls();
+            const holdingSilent = typeof this._sharedMediaSession.isHoldingIdleSilentTrack === 'function'
+                && this._sharedMediaSession.isHoldingIdleSilentTrack();
+            if (!holdingSilent) {
+                // Live mic was only muted. Re-enable before Streams copies enabled state.
+                this._sharedMediaSession.resumeLocalAudio();
+            }
+            this._pendingMediaRefresh = this._sharedMediaSession.refreshMediaStreamBetweenCalls();
+            this._awaitMediaRefreshBeforeConnect = !!holdingSilent;
         }
         // Store contact-provided credentials (only used during real call, not standby PC)
         this._currentContactIceCredentials = iceServers ? iceServers : this._currentContactIceCredentials;
@@ -12523,6 +12539,16 @@ class RtcPeerConnectionManagerV2 {
                 });
             }
             callSession._sessionReport.userAgentData = JSON.stringify(this._userAgentData);
+            if (this._awaitMediaRefreshBeforeConnect && this._pendingMediaRefresh) {
+                try {
+                    yield this._pendingMediaRefresh;
+                }
+                catch (error) {
+                    this._logger.warn("Idle media refresh did not complete before connect", error).sendInternalLogToServer();
+                }
+            }
+            this._pendingMediaRefresh = null;
+            this._awaitMediaRefreshBeforeConnect = false;
             if (this.isSharedMediaSessionEstablished()) {
                 callSession.onSharedMediaSessionEvent('isPersistentConnectionAllowlistedAndEnabled', this.isPersistentConnectionAllowlistedAndEnabled());
                 callSession.onSharedMediaSessionEvent("peerConnectionId", this._peerConnectionId);
@@ -12652,6 +12678,8 @@ class RtcPeerConnectionManagerV2 {
                 this._logger.info(`PeerConnectionManager destroy persistent peer connection (serverInitiated: ${serverInitiated})`);
                 this._sharedMediaSession.hangup(serverInitiated);
                 this._sharedMediaSession = null;
+                this._pendingMediaRefresh = null;
+                this._awaitMediaRefreshBeforeConnect = false;
                 // the actual peer connection and media stream will be cleaned up by sharedMediaSession Hangup
                 this._pc = null;
                 this._peerConnectionId = null;
@@ -13184,6 +13212,8 @@ class RtcPeerConnectionManagerV2 {
      * @private
      */
     _cleanupSharedMediaSessionState() {
+        this._pendingMediaRefresh = null;
+        this._awaitMediaRefreshBeforeConnect = false;
         this._callSessions.clear();
         this._signalingChannelManager.clearCallSessionCallbacks();
         this._sharedMediaSession = null;
@@ -13917,42 +13947,75 @@ var ConnectContactState = /*#__PURE__*/function (_RTCSessionState7) {
       var logger = this.logger;
       var self = this;
       rtcSession._sessionReport.isExistingPersistentPeerConnection = true;
-      rtcSession._pcm._signalingChannel.connectContact();
+      var existingTrack = null;
       try {
-        rtcSession._pcm._mediaStream = self._createMediaStream(rtcSession._pc.getSenders()[0].track);
-        rtcSession._onLocalStreamAdded(rtcSession, rtcSession._pcm._mediaStream);
+        existingTrack = rtcSession._pc.getSenders()[0].track;
       } catch (error) {
         logger.error("[connectContact] Failed to get audio track from existing peer connection").withException(error);
       }
-      this.transit(new TalkingState(this._rtcSession));
-      // if the rtcSession is using UserProvidedStream, we do not override it
+      var waitForMicrophone = (0, idle_silent_track_1.isIdleSilentTrack)(existingTrack) && !rtcSession._isUserProvidedStream;
+      var publishExistingStream = function publishExistingStream() {
+        try {
+          rtcSession._pcm._mediaStream = self._createMediaStream(rtcSession._pc.getSenders()[0].track);
+          rtcSession._onLocalStreamAdded(rtcSession, rtcSession._pcm._mediaStream);
+        } catch (error) {
+          logger.error("[connectContact] Failed to get audio track from existing peer connection").withException(error);
+        }
+      };
+      var enterTalking = function enterTalking() {
+        if (self._isCurrentState()) {
+          self.transit(new TalkingState(rtcSession));
+        }
+      };
+      var connectAndTalk = function connectAndTalk() {
+        rtcSession._pcm._signalingChannel.connectContact();
+        publishExistingStream();
+        enterTalking();
+      };
+      if (!waitForMicrophone) {
+        connectAndTalk();
+      }
       if (rtcSession._isUserProvidedStream) {
         logger.log("Not resetting media stream as user provided stream is being used");
-      } else {
-        var sessionGumPromise = this._gUM(rtcSession._buildMediaConstraints());
-        sessionGumPromise.then(function (newMicrophoneStream) {
-          try {
-            var newMicrophoneTrack = newMicrophoneStream.getAudioTracks()[0];
-            // Replace the audio track in the RtcPeerConnection
-            if (rtcSession._isUserProvidedStream) {
-              logger.log("Not resetting media stream as user provided stream was set after rtcJs GUM");
-            } else {
-              rtcSession._pc.getSenders()[0].replaceTrack(newMicrophoneTrack).then(function () {
-                rtcSession._pcm._mediaStream = self._createMediaStream(rtcSession._pc.getSenders()[0].track);
-                rtcSession._onLocalStreamAdded(rtcSession, rtcSession._pcm._mediaStream);
-                logger.log("[connectContact] Audio device set successfully and _onLocalStreamAdded triggered");
-                logger.info("[connectContact] Audio track settings: ".concat(JSON.stringify(newMicrophoneTrack.getSettings()))).sendInternalLogToServer();
-              });
+        return;
+      }
+      this._gUM(rtcSession._buildMediaConstraints()).then(function (newMicrophoneStream) {
+        try {
+          var newMicrophoneTrack = newMicrophoneStream.getAudioTracks()[0];
+          if (rtcSession._isUserProvidedStream) {
+            logger.log("Not resetting media stream as user provided stream was set after rtcJs GUM");
+            if (waitForMicrophone) {
+              connectAndTalk();
             }
-          } catch (e) {
-            logger.error("[connectContact] Failed to update audio track for the peer connection").withException(e);
             return;
           }
-        })["catch"](function (e) {
-          logger.error("[connectContact] Failed to get microphone stream from getUserMedia").withException(e);
-          return;
-        });
-      }
+          rtcSession._pc.getSenders()[0].replaceTrack(newMicrophoneTrack).then(function () {
+            rtcSession._pcm._mediaStream = self._createMediaStream(rtcSession._pc.getSenders()[0].track);
+            rtcSession._onLocalStreamAdded(rtcSession, rtcSession._pcm._mediaStream);
+            logger.log("[connectContact] Audio device set successfully and _onLocalStreamAdded triggered");
+            logger.info("[connectContact] Audio track settings: ".concat(JSON.stringify(newMicrophoneTrack.getSettings()))).sendInternalLogToServer();
+            if (waitForMicrophone) {
+              rtcSession._pcm._signalingChannel.connectContact();
+              enterTalking();
+            }
+          })["catch"](function (e) {
+            logger.error("[connectContact] Failed to update audio track for the peer connection").withException(e);
+            if (waitForMicrophone) {
+              connectAndTalk();
+            }
+          });
+        } catch (e) {
+          logger.error("[connectContact] Failed to update audio track for the peer connection").withException(e);
+          if (waitForMicrophone) {
+            connectAndTalk();
+          }
+        }
+      })["catch"](function (e) {
+        logger.error("[connectContact] Failed to get microphone stream from getUserMedia").withException(e);
+        if (waitForMicrophone) {
+          connectAndTalk();
+        }
+      });
     }
   }, {
     key: "_gUM",
@@ -17566,10 +17629,16 @@ var SharedMediaSession = /*#__PURE__*/function () {
     value: function _shouldCaptureIdleSilentTrack() {
       return !this._contactToken && this._isPersistentConnectionEnabled && (0, idle_silent_track_1.isStandardBrowserStrategy)(this._strategy);
     }
+  }, {
+    key: "isHoldingIdleSilentTrack",
+    value: function isHoldingIdleSilentTrack() {
+      return (0, idle_silent_track_1.sessionHoldsIdleSilentTrack)(this);
+    }
     /**
      * Idle persistent connection must not hold the microphone. Mute first, then
      * replace the sender with a silent track and stop the microphone track.
-     * VDI strategies are left muted; their redirected tracks are not stopped.
+     * VDI strategies and user-provided streams are left muted; those tracks
+     * are not stopped.
      */
   }, {
     key: "releaseMicrophoneWhileIdle",
@@ -18328,12 +18397,10 @@ var SharedMediaSession = /*#__PURE__*/function () {
       this._logger.info("Reset ICE restart metrics for new call").sendInternalLogToServer();
     }
     /**
-     * Refresh media stream between calls (non-blocking)
-     * Called when a new call arrives after previous calls have ended
-     * Handles audio device changes that occurred between calls
-     * This is particularly important for:
-     * - VDI users who may have device changes between calls
-     * - Non-VDI users with audio permission disabled who face device issues
+     * Refresh media stream between calls.
+     * Called when a new call arrives after previous calls have ended.
+     * Returns a promise so the next connect can wait when the idle sender
+     * is a silent track (no live microphone to unmute).
      */
   }, {
     key: "refreshMediaStreamBetweenCalls",
@@ -18342,13 +18409,12 @@ var SharedMediaSession = /*#__PURE__*/function () {
       // Check if we should skip refresh
       if (this._isUserProvidedStream) {
         this._logger.log("Not refreshing media stream - user provided stream is being used");
-        return;
+        return Promise.resolve();
       }
       this._logger.info("Refreshing media stream between calls").sendInternalLogToServer();
       // Use default device constraints (no specific deviceId) - matches ConnectContact behavior
       var constraints = this._buildMediaConstraints();
-      var gumPromise = this._strategy._gUM(constraints);
-      gumPromise.then(function (newStream) {
+      return this._strategy._gUM(constraints).then(function (newStream) {
         // Double-check in case user set stream during async gUM
         if (_this8._isUserProvidedStream) {
           _this8._logger.log("User provided stream set during gUM, aborting refresh");

@@ -1431,6 +1431,24 @@ describe('SharedMediaSession', () => {
                 expect(replaceTrack).to.have.been.calledOnce;
                 delete (globalThis as any).AudioContext;
             });
+
+            it('does not stop a user-provided microphone', async () => {
+                const session = new SharedMediaSession(config);
+                session._isUserProvidedStream = true;
+                const oldStop = sinon.spy();
+                (session as any)._localStream = {
+                    getAudioTracks: () => [{ kind: 'audio', enabled: true, stop: oldStop }]
+                };
+                const replaceTrack = sinon.stub().resolves();
+                (session as any)._pc = {
+                    getSenders: () => [{ track: { kind: 'audio' }, replaceTrack }]
+                };
+
+                await session.releaseMicrophoneWhileIdle();
+
+                expect(oldStop).to.not.have.been.called;
+                expect(replaceTrack).to.not.have.been.called;
+            });
         });
 
         describe('CreateOfferState', () => {

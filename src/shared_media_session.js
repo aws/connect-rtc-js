@@ -38,6 +38,7 @@ import {
     isIdleSilentTrack,
     isStandardBrowserStrategy,
     replaceSenderWithSilentTrack,
+    sessionHoldsIdleSilentTrack,
     stopIdleSilentTrack
 } from './idle_silent_track';
 
@@ -896,10 +897,15 @@ export default class SharedMediaSession {
             && isStandardBrowserStrategy(this._strategy);
     }
 
+    isHoldingIdleSilentTrack() {
+        return sessionHoldsIdleSilentTrack(this);
+    }
+
     /**
      * Idle persistent connection must not hold the microphone. Mute first, then
      * replace the sender with a silent track and stop the microphone track.
-     * VDI strategies are left muted; their redirected tracks are not stopped.
+     * VDI strategies and user-provided streams are left muted; those tracks
+     * are not stopped.
      */
     releaseMicrophoneWhileIdle() {
         this.pauseLocalAudio();
@@ -1631,27 +1637,24 @@ export default class SharedMediaSession {
     }
 
     /**
-     * Refresh media stream between calls (non-blocking)
-     * Called when a new call arrives after previous calls have ended
-     * Handles audio device changes that occurred between calls
-     * This is particularly important for:
-     * - VDI users who may have device changes between calls
-     * - Non-VDI users with audio permission disabled who face device issues
+     * Refresh media stream between calls.
+     * Called when a new call arrives after previous calls have ended.
+     * Returns a promise so the next connect can wait when the idle sender
+     * is a silent track (no live microphone to unmute).
      */
     refreshMediaStreamBetweenCalls() {
         // Check if we should skip refresh
         if (this._isUserProvidedStream) {
             this._logger.log("Not refreshing media stream - user provided stream is being used");
-            return;
+            return Promise.resolve();
         }
         
         this._logger.info("Refreshing media stream between calls").sendInternalLogToServer();
         
         // Use default device constraints (no specific deviceId) - matches ConnectContact behavior
         const constraints = this._buildMediaConstraints();
-        const gumPromise = this._strategy._gUM(constraints);
-        
-        gumPromise.then((newStream) => {
+
+        return this._strategy._gUM(constraints).then((newStream) => {
             // Double-check in case user set stream during async gUM
             if (this._isUserProvidedStream) {
                 this._logger.log("User provided stream set during gUM, aborting refresh");
