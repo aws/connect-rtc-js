@@ -33,6 +33,11 @@ import StandardStrategy from "./strategies/StandardStrategy";
 import {
     ConnectedSubstate
 } from './rtc_session_talking_substates';
+import {
+    createSilentMediaStream,
+    isStandardBrowserStrategy,
+    replaceSenderWithSilentTrack
+} from './idle_silent_track';
 
 export class RTCSessionState {
     /**
@@ -89,6 +94,27 @@ export class GrabLocalMediaState extends RTCSessionState {
         if (self._rtcSession._isUserProvidedStream) {
             self.transit(new CreateOfferState(self._rtcSession));
         } else {
+            var pcm = self._rtcSession._pcm;
+            if (pcm
+                && typeof pcm.isPersistentConnectionEnabled === 'function'
+                && pcm.isPersistentConnectionEnabled()
+                && !pcm._contactToken
+                && isStandardBrowserStrategy(self._rtcSession._strategy)) {
+                try {
+                    const stream = createSilentMediaStream();
+                    self._rtcSession._idleAudioContext = stream._idleAudioContext;
+                    self._rtcSession._localStream = stream;
+                    pcm._mediaStream = stream;
+                    self._rtcSession._onGumSuccess(self._rtcSession);
+                    self.transit(new CreateOfferState(self._rtcSession));
+                    return;
+                } catch (e) {
+                    const warnLog = self.logger.warn('Silent idle track unavailable, capturing microphone', e);
+                    if (warnLog && warnLog.sendInternalLogToServer) {
+                        warnLog.sendInternalLogToServer();
+                    }
+                }
+            }
             var gumTimeoutPromise = new Promise((resolve, reject) => {
                 setTimeout(() => {
                     reject(new GumTimeout('Local media has not been initialized yet.'));
@@ -688,6 +714,15 @@ export class CleanUpState extends RTCSessionState {
             }
             // For persistent connection, pause the local audio when we destroy the RtcSession, because we don't want to transmit any audio when agent is idle
             this._rtcSession.pauseLocalAudio();
+            if (typeof this._rtcSession._pcm.isPersistentConnectionEnabled === 'function'
+                && this._rtcSession._pcm.isPersistentConnectionEnabled()) {
+                var rtcSession = this._rtcSession;
+                void replaceSenderWithSilentTrack(rtcSession).then(function (replaced) {
+                    if (replaced && rtcSession._pcm) {
+                        rtcSession._pcm._mediaStream = rtcSession._localStream;
+                    }
+                }).catch(function () {});
+            }
         }
         this._startTime = Date.now();
         this._rtcSession._stopSession();

@@ -562,8 +562,13 @@ export default class RtcPeerConnectionManagerV2 {
                 this.destroy();
                 
             } else {
-                // Healthy and using persistent connection - pause and start timer
+                // Healthy and using persistent connection - pause and start timer.
+                // pauseLocalAudio mutes. releaseMicrophoneWhileIdle stops the
+                // browser microphone on StandardStrategy so the OS indicator goes off.
                 this._sharedMediaSession.pauseLocalAudio();
+                if (typeof this._sharedMediaSession.releaseMicrophoneWhileIdle === 'function') {
+                    void this._sharedMediaSession.releaseMicrophoneWhileIdle();
+                }
                 this.startInactivityTimer();
             }
         }
@@ -955,6 +960,9 @@ export default class RtcPeerConnectionManagerV2 {
                 if (this._callSessions.size === 0) {
                     this._logger.info("Page-load SharedMediaSession connected with no active calls, pausing audio").sendInternalLogToServer();
                     this._sharedMediaSession.pauseLocalAudio();
+                    if (typeof this._sharedMediaSession.releaseMicrophoneWhileIdle === 'function') {
+                        void this._sharedMediaSession.releaseMicrophoneWhileIdle();
+                    }
                     if (this._inactivityDuration > 0) {
                         this.startInactivityTimer();
                     }
